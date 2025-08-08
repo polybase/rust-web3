@@ -30,151 +30,190 @@ pub use feature_gated::*;
 mod feature_gated {
     use super::*;
     use crate::types::Address;
-    use once_cell::sync::Lazy;
-    pub use secp256k1::SecretKey;
-    use secp256k1::{
-        ecdsa::{RecoverableSignature, RecoveryId},
-        All, Message, PublicKey, Secp256k1,
-    };
+    use std::convert::TryFrom;
     use std::ops::Deref;
 
-    static CONTEXT: Lazy<Secp256k1<All>> = Lazy::new(Secp256k1::new);
+    // k256 (pure-Rust secp256k1) for WASM-friendly ECDSA
+    use k256::ecdsa::{
+        signature::hazmat::PrehashSigner as _, RecoveryId, Signature as KSignature, SigningKey as KSigningKey,
+        VerifyingKey,
+    };
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
 
     /// A trait representing ethereum-compatible key with signing capabilities.
     ///
-    /// The purpose of this trait is to prevent leaking `secp256k1::SecretKey` struct
-    /// in stack or memory.
-    /// To use secret keys securely, they should be wrapped in a struct that prevents
-    /// leaving copies in memory (both when it's moved or dropped). Please take a look
-    /// at:
-    /// - https://github.com/graphprotocol/solidity-bindgen/blob/master/solidity-bindgen/src/secrets.rs
-    /// - or https://crates.io/crates/zeroize
-    /// if you care enough about your secrets to be used securely.
+    /// The purpose of this trait is to prevent leaking secret key material.
+    /// Wrap raw keys in a type that doesn't copy around in memory.
     ///
-    /// If it's enough to pass a reference to `SecretKey` (lifetimes) than you can use `SecretKeyRef`
-    /// wrapper.
+    /// If it's enough to pass a reference to the secret key (lifetimes), then you can use `SecretKeyRef`.
     pub trait Key {
-        /// Sign given message and include chain-id replay protection.
+        /// Sign given 32-byte message hash and include chain-id replay protection.
         ///
         /// When a chain ID is provided, the `Signature`'s V-value will have chain replay
         /// protection added (as per EIP-155). Otherwise, the V-value will be in
-        /// 'Electrum' notation.
+        /// 'Electrum' notation (27/28).
         fn sign(&self, message: &[u8], chain_id: Option<u64>) -> Result<Signature, SigningError>;
 
-        /// Sign given message without manipulating V-value; used for typed transactions
-        /// (AccessList and EIP-1559)
+        /// Sign given 32-byte message hash without manipulating V-value; used for typed transactions
+        /// (AccessList and EIP-1559) where `v` is the y-parity (0/1).
         fn sign_message(&self, message: &[u8]) -> Result<Signature, SigningError>;
 
         /// Get public address that this key represents.
         fn address(&self) -> Address;
     }
 
-    /// A `SecretKey` reference wrapper.
+    /// A concrete secret key wrapper (local newtype over k256::ecdsa::SigningKey).
     ///
-    /// A wrapper around `secp256k1::SecretKey` reference, which enables it to be used in methods expecting
-    /// `Key` capabilities.
+    /// We provide this wrapper so the rest of the crate (and tests) can keep using
+    /// `signing::SecretKey::from_slice(...)` and `SecretKeyRef`.
+    #[derive(Debug, Clone)]
+    pub struct SecretKey(pub KSigningKey);
+
+    impl SecretKey {
+        /// Initialize from raw 32-byte secret (big-endian).
+        pub fn from_slice(bytes: &[u8]) -> Result<Self, k256::ecdsa::Error> {
+            KSigningKey::from_bytes(bytes.into()).map(SecretKey)
+        }
+    }
+
+    impl std::str::FromStr for SecretKey {
+        type Err = k256::ecdsa::Error;
+
+        fn from_str(s: &str) -> Result<Self, Self::Err> {
+            let bytes = hex::decode(s).map_err(|_| k256::ecdsa::Error::new())?;
+            Self::from_slice(&bytes)
+        }
+    }
+
+    impl Deref for SecretKey {
+        type Target = KSigningKey;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    /// A `SecretKey` reference wrapper providing `Key` capabilities.
     pub struct SecretKeyRef<'a> {
-        pub(super) key: &'a SecretKey,
+        pub(super) key: &'a KSigningKey,
     }
 
     impl<'a> SecretKeyRef<'a> {
-        /// A simple wrapper around a reference to `SecretKey` which allows it to be usable for signing.
-        pub fn new(key: &'a SecretKey) -> Self {
+        /// Wrap a reference to a signing key for use where `Key` is required.
+        pub fn new(key: &'a KSigningKey) -> Self {
             Self { key }
         }
     }
 
     impl<'a> From<&'a SecretKey> for SecretKeyRef<'a> {
-        fn from(key: &'a SecretKey) -> Self {
-            Self::new(key)
+        fn from(sk: &'a SecretKey) -> Self {
+            Self::new(&sk.0)
         }
     }
 
     impl<'a> Deref for SecretKeyRef<'a> {
-        type Target = SecretKey;
-
+        type Target = KSigningKey;
         fn deref(&self) -> &Self::Target {
             self.key
         }
     }
 
-    impl<T: Deref<Target = SecretKey>> Key for T {
+    // `Key` is implemented for anything that derefs to a k256 SigningKey:
+    impl<T: Deref<Target = KSigningKey>> Key for T {
         fn sign(&self, message: &[u8], chain_id: Option<u64>) -> Result<Signature, SigningError> {
-            let message = Message::from_slice(message).map_err(|_| SigningError::InvalidMessage)?;
-            let (recovery_id, signature) = CONTEXT.sign_ecdsa_recoverable(&message, self).serialize_compact();
+            let msg = require_32_nonzero(message)?;
 
-            let standard_v = recovery_id.to_i32() as u64;
+            // Sign the *prehashed* 32-byte message (no rehashing).
+            let sig: KSignature = self.sign_prehash(msg).map_err(|_| SigningError::InvalidMessage)?;
+
+            // Compute RecoveryId deterministically from the verifying key + signature + prehash.
+            let vk: VerifyingKey = *self.verifying_key();
+            let recid =
+                RecoveryId::trial_recovery_from_prehash(&vk, msg, &sig).map_err(|_| SigningError::InvalidMessage)?;
+
+            // Ethereum V:
+            // - legacy/EIP-155: v = 27/28 + (2*chain_id + 8?) → in practice: 35 + 2*chain_id + y_parity
+            // - here we derive y-parity from the low bit of RecoveryId.
+            let y_parity = (recid.to_byte() & 1) as u64;
             let v = if let Some(chain_id) = chain_id {
-                // When signing with a chain ID, add chain replay protection.
-                standard_v + 35 + chain_id * 2
+                35 + chain_id * 2 + y_parity
             } else {
-                // Otherwise, convert to 'Electrum' notation.
-                standard_v + 27
+                27 + y_parity
             };
-            let r = H256::from_slice(&signature[..32]);
-            let s = H256::from_slice(&signature[32..]);
 
+            let (r, s) = split_rs(&sig);
             Ok(Signature { v, r, s })
         }
 
         fn sign_message(&self, message: &[u8]) -> Result<Signature, SigningError> {
-            let message = Message::from_slice(message).map_err(|_| SigningError::InvalidMessage)?;
-            let (recovery_id, signature) = CONTEXT.sign_ecdsa_recoverable(&message, self).serialize_compact();
+            let msg = require_32_nonzero(message)?;
 
-            let v = recovery_id.to_i32() as u64;
-            let r = H256::from_slice(&signature[..32]);
-            let s = H256::from_slice(&signature[32..]);
+            let sig: KSignature = self.sign_prehash(msg).map_err(|_| SigningError::InvalidMessage)?;
 
+            let vk: VerifyingKey = *self.verifying_key();
+            let recid =
+                RecoveryId::trial_recovery_from_prehash(&vk, msg, &sig).map_err(|_| SigningError::InvalidMessage)?;
+
+            // For typed txs, `v` is the y-parity (0 or 1).
+            let v = (recid.to_byte() & 1) as u64;
+
+            let (r, s) = split_rs(&sig);
             Ok(Signature { v, r, s })
         }
 
         fn address(&self) -> Address {
-            secret_key_address(self)
+            let vk: VerifyingKey = *self.verifying_key();
+            public_key_address(&vk)
         }
     }
 
-    /// Recover a sender, given message and the signature.
+    /// Recover a sender, given 32-byte message hash and the signature + recovery id.
     ///
-    /// Signature and `recovery_id` can be obtained from `types::Recovery` type.
+    /// Signature and `recovery_id` can be obtained from `types::Recovery`.
     pub fn recover(message: &[u8], signature: &[u8], recovery_id: i32) -> Result<Address, RecoveryError> {
-        let message = Message::from_slice(message).map_err(|_| RecoveryError::InvalidMessage)?;
-        let recovery_id = RecoveryId::from_i32(recovery_id).map_err(|_| RecoveryError::InvalidSignature)?;
-        let signature =
-            RecoverableSignature::from_compact(signature, recovery_id).map_err(|_| RecoveryError::InvalidSignature)?;
-        let public_key = CONTEXT
-            .recover_ecdsa(&message, &signature)
-            .map_err(|_| RecoveryError::InvalidSignature)?;
+        let msg = require_32_nonzero(message).map_err(|_| RecoveryError::InvalidMessage)?;
+        let sig = KSignature::try_from(signature).map_err(|_| RecoveryError::InvalidSignature)?;
+        let recid = RecoveryId::try_from(recovery_id as u8).map_err(|_| RecoveryError::InvalidSignature)?;
 
-        Ok(public_key_address(&public_key))
+        let vk = VerifyingKey::recover_from_prehash(msg, &sig, recid).map_err(|_| RecoveryError::InvalidSignature)?;
+        Ok(public_key_address(&vk))
     }
 
-    /// Gets the address of a public key.
+    /// Compute the Ethereum address from a verifying key.
     ///
-    /// The public address is defined as the low 20 bytes of the keccak hash of
-    /// the public key. Note that the public key returned from the `secp256k1`
-    /// crate is 65 bytes long, that is because it is prefixed by `0x04` to
-    /// indicate an uncompressed public key; this first byte is ignored when
-    /// computing the hash.
-    pub(crate) fn public_key_address(public_key: &PublicKey) -> Address {
-        let public_key = public_key.serialize_uncompressed();
-
-        debug_assert_eq!(public_key[0], 0x04);
-        let hash = keccak256(&public_key[1..]);
-
+    /// The address is the low 20 bytes of keccak256 of the uncompressed SEC1 public key bytes (skip 0x04 prefix).
+    pub(crate) fn public_key_address(public_key: &VerifyingKey) -> Address {
+        let encoded = public_key.to_encoded_point(false);
+        let pubkey = encoded.as_bytes();
+        debug_assert_eq!(pubkey[0], 0x04);
+        let hash = keccak256(&pubkey[1..]);
         Address::from_slice(&hash[12..])
     }
 
     /// Gets the public address of a private key.
     pub(crate) fn secret_key_address(key: &SecretKey) -> Address {
-        let secp = &*CONTEXT;
-        let public_key = PublicKey::from_secret_key(secp, key);
-        public_key_address(&public_key)
+        public_key_address(&key.0.verifying_key())
+    }
+
+    #[inline]
+    fn require_32_nonzero(slice: &[u8]) -> Result<&[u8], SigningError> {
+        if slice.len() != 32 || slice.iter().all(|b| *b == 0) {
+            return Err(SigningError::InvalidMessage);
+        }
+        Ok(slice)
+    }
+
+    #[inline]
+    fn split_rs(sig: &KSignature) -> (H256, H256) {
+        let b = sig.to_bytes();
+        let r = H256::from_slice(&b[..32]);
+        let s = H256::from_slice(&b[32..]);
+        (r, s)
     }
 }
 
 /// A struct that represents the components of a secp256k1 signature.
 pub struct Signature {
-    /// V component in electrum format with chain-id replay protection.
+    /// V component in electrum format or y-parity (depending on context).
     pub v: u64,
     /// R component of the signature.
     pub r: H256,
@@ -206,12 +245,10 @@ pub fn namehash(name: &str) -> NameHash {
     }
 
     let mut labels: Vec<&str> = name.split('.').collect();
-
     labels.reverse();
 
     for label in labels.iter() {
         let label_hash = keccak256(label.as_bytes());
-
         node = keccak256(&[node, label_hash].concat());
     }
 
@@ -228,10 +265,8 @@ where
     S: AsRef<[u8]>,
 {
     let message = message.as_ref();
-
     let mut eth_message = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
     eth_message.extend_from_slice(message);
-
     keccak256(&eth_message).into()
 }
 

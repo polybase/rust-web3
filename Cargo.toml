@@ -28,15 +28,17 @@ serde = { version = "1.0.90", features = ["derive"] }
 serde_json = "1.0.39"
 tiny-keccak = { version = "2.0.1", features = ["keccak"] }
 pin-project = "1.0"
+
 # Optional deps
-secp256k1 = { version = "0.27", features = ["recovery"], optional = true }
-once_cell = { version = "1.8.0", optional = true }
+# Switched from secp256k1 -> k256 (pure Rust; WASM-friendly)
+k256 = { version = "0.13", default-features = false, features = ["ecdsa"], optional = true }
 
 ## HTTP
 base64 = { version = "0.21", optional = true }
 bytes = { version = "1.0", optional = true }
 reqwest = { version = "0.11", optional = true, default-features = false, features = ["json"] }
 headers = { version = "0.3", optional = true }
+
 ## WS
 # async-native-tls = { git = "https://github.com/async-email/async-native-tls.git", rev = "b5b5562d6cea77f913d4cbe448058c031833bf17", optional = true, default-features = false }
 # Temporarily use forked version released to crates.io
@@ -46,8 +48,10 @@ tokio = { version = "1.0", optional = true, features = ["full"] }
 tokio-stream = { version = "0.1", optional = true }
 tokio-util = { version = "0.7", optional = true, features = ["compat", "io"] }
 soketto = { version = "0.7.0", optional = true }
+
 ## Shared (WS, HTTP)
 url = { version = "2.1", optional = true }
+
 ## EIP-1193
 js-sys = { version = "0.3.45", optional = true }
 ### This is a transitive dependency, only here so we can turn on its wasm_bindgen feature
@@ -72,12 +76,16 @@ tokio-stream = { version = "0.1", features = ["net"] }
 default = ["http-tls", "signing", "ws-tls-tokio", "ipc-tokio"]
 wasm = ["futures-timer/wasm-bindgen", "getrandom", "js-sys", "rand", "serde-wasm-bindgen", "wasm-bindgen", "wasm-bindgen-futures"]
 eip-1193 = ["wasm"]
+
 _http_base = ["reqwest", "bytes", "url", "base64", "headers"]
 http = ["_http_base"]
 http-tls = ["http", "reqwest/default-tls"]
 http-native-tls = ["http", "reqwest/native-tls"]
 http-rustls-tls = ["http", "reqwest/rustls-tls"]
-signing = ["secp256k1", "once_cell"]
+
+# Swap signing from secp256k1+once_cell -> k256
+signing = ["k256"]
+
 ws-tokio = ["soketto", "url", "tokio", "tokio-util", "headers"]
 ws-async-std = ["soketto", "url", "async-std", "headers"]
 ws-tls-tokio = ["async-native-tls", "async-native-tls/runtime-tokio", "ws-tokio"]

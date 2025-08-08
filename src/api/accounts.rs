@@ -390,7 +390,7 @@ mod tests {
 
         let signed = {
             let accounts = Accounts::new(&transport);
-            futures::executor::block_on(accounts.sign_transaction(tx, &key))
+            futures::executor::block_on(accounts.sign_transaction(tx, key))
         };
 
         transport.assert_request(
@@ -428,7 +428,7 @@ mod tests {
                 chain_id: Some(42),
                 ..Default::default()
             },
-            &key,
+            key,
         ))
         .unwrap();
 
@@ -510,7 +510,7 @@ mod tests {
 
         let accounts = Accounts::new(TestTransport::default());
 
-        let signed = accounts.sign("rust-web3 rocks!", &key);
+        let signed = accounts.sign("rust-web3 rocks!", &*key.clone());
         let recovered = accounts.recover(&signed).unwrap();
         assert_eq!(recovered, address);
 
@@ -521,7 +521,7 @@ mod tests {
                 chain_id: Some(42),
                 ..Default::default()
             },
-            &key,
+            key,
         ))
         .unwrap();
         let recovered = accounts.recover(&signed).unwrap();

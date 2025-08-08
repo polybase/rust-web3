@@ -29,7 +29,7 @@ async fn main() -> web3::Result {
     };
 
     // Sign the tx (can be done offline)
-    let signed = web3.accounts().sign_transaction(tx_object, &prvk).await?;
+    let signed = web3.accounts().sign_transaction(tx_object, prvk).await?;
 
     // Send the tx to infura
     let result = web3.eth().send_raw_transaction(signed.raw_transaction).await?;

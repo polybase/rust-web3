@@ -254,7 +254,7 @@ mod tests {
         }
 
         // given
-        let addr = "127.0.0.1:3001";
+        let addr = "127.0.0.1:3002";
         // start server
         let service = make_service_fn(|_| async { Ok::<_, hyper::Error>(service_fn(handler)) });
         let server = hyper::Server::bind(&addr.parse().unwrap()).serve(service);
